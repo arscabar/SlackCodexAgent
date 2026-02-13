@@ -1,578 +1,93 @@
-# Slack MCP Server
+# Slack MCP Server (Codex CLI)
 
-Claude Code ↔ 사용자 간 Slack 기반 양방향 커뮤니케이션 MCP 서버.
+Slack을 통해 Codex CLI 에이전트를 원격 제어하기 위한 MCP 서버입니다.
 
-Slack을 통해 Claude Code 에이전트를 원격으로 제어하고, 멀티 에이전트 팀을 관리하며, 위험한 명령에 대해 Slack 기반 승인 워크플로우를 수행할 수 있습니다.
-
-## 주요 기능
-
-- **원격 제어**: Slack 채널에서 Claude Code에게 명령을 보내고, 결과를 스레드로 받기
-- **명령 루프**: `slack_command_loop`로 채팅 인터페이스를 완전히 대체
-- **백그라운드 폴러**: 10초 간격 자동 메시지 수집 — 도구 호출 없이도 메시지 유실 방지
-- **긴 메시지 자동 처리**: 3,900자 초과 시 자동 분할, 8,000자 초과 시 파일 업로드
-- **에이전트 팀 관리**: 전용 채널 생성, 역할별 이름/아이콘 표시, 브로드캠스트- **에이전트 페르소나**: 12종 named persona (Aria👑, Sage📋, Forge🔨 등) — 역할별 고유 이름·이모지 자동 표시
-- **@멘션 시스템**: 페르소나 이름·역할·멤버 ID로 @멘션 → 멘션 큐 저장 → `slack_mention_check`로 수신 확인
-- **리액션-커맨드**: Slack 이모지 리액션(✅❌🚀🔄🗑️❓)을 커맨드로 자동 변환- **영구 컨텍스트 관리**: SQLite 기반 태스크/의사결정/에이전트 컨텍스트 저장 — 컨텍스트 압축 후 즉시 복구
-- **핫 리로드**: `slack_reload`로 TypeScript 빌드 + 서버 재시작 — wrapper.js로 Claude Code 연결 유지
-- **승인 훅**: 위험 명령(git push, rm 등) + MCP 도구 + 권한 요청 모두 Slack 승인 지원, 안전 명령 자동 바이패스
-- **파일 전송**: Slack 파일 다운로드/업로드 (이미지, 문서, 로그 등)
-- **하트비트**: 에이전트 생존 감시 — 무응답 에이전트 자동 감지 + 리더 알림
-- **대시보드**: 팀 진행률·에이전트 상태·Rate Limiter 메트릭을 카드 형태 대시보드로 표시
-- **Rate Limiter**: Slack API 중앙집중 토큰 버킷 + 429 자동 백오프 + 메트릭 수집
-- **DM + 예약 메시지**: 개인 DM, 예약 전송, 메시지 고정
-- **인박스 검색**: FTS5 전문검색으로 맞춤형 메시지 검색
-- **팀 권한 요청**: 팀원→리더 권한 요청/승인 워크플로우 (Slack 리액션/텍스트 응답)
-- **그레이스풀 셧다운**: SIGINT/SIGTERM 시 상태 자동 저장 + Slack 재시작 알림
-
-## 프로젝트 구조
-
-```
-src/
-├── index.ts               # 엔트리포인트 (도구 등록 + 서버 시작)
-├── wrapper.ts             # 자동 재시작 래퍼 (exit 42 → 핫 리로드)
-├── background-poller.ts   # 백그라운드 메시지 수집기 (10초 간격)
-├── types.ts               # 인터페이스, 상수, 타입 정의 + 에이전트 페르소나
-├── db.ts                  # SQLite 초기화 + 데이터 접근 헬퍼
-├── state.ts               # JSON 상태 관리 + 팀 레지스트리
-├── slack-client.ts        # WebClient + sendSmart + 메시지 분할
-├── formatting.ts          # 메시지 포맷 + 리치 포맷팅 유틸리티
-├── rate-limiter.ts        # 중앙집중 Rate Limiter (토큰 버킷 + 자동 백오프)
-├── approval-hook.ts       # 범용 Slack 승인 훅 (Bash + 도구 + 권한)
-└── tools/
-    ├── basic.ts           # 기본 통신 + 응답 + 진단 (10개 도구)
-    ├── content.ts         # 코드/스니펫 업로드 (2개 도구)
-    ├── loop.ts            # 명령 루프 + 인박스 + 리액션 커맨드 (3개 도구)
-    ├── team.ts            # 팀 관리 + 페르소나 멘션 (11개 도구)
-    ├── context.ts         # 팀 컨텍스트 관리 (7개 도구)
-    ├── approval.ts        # 승인 요청 (1개 도구)
-    ├── file.ts            # 파일 다운로드/업로드 (2개 도구)
-    ├── state.ts           # 상태 저장/복원 + 비용 보고 (3개 도구)
-    └── dashboard.ts       # 대시보드 + 하트비트 + DM + 예약/검색/권한 (10개 도구)
-```
-
-## 워크플로우
-
-```
-사용자 (Slack)             Agent (Claude Code)
-    │                            │
-    ├─── 명령 입력 ────────────→│  slack_read_messages / slack_command_loop
-    │                            ├── 수신 확인 리액션 (👀)
-    │                            ├── 작업 수행
-    │                            ├── 결과 전송 (slack_reply_thread)
-    │←── 결과 수신 ────────────┤  완료 리액션 (✅)
-    ├─── 피드백 ──────────────→│  slack_wait_for_reply
-    │                            ├── 피드백 반영
-    │                            └── 다음 명령 대기 (루프)
-```
-
-## 빠른 시작
-
-### 1. 설치
+## 설치
 
 ```bash
-git clone https://github.com/berrzebb/mcp-slack-agent-team.git
-cd mcp-slack-agent-team/mcp-servers/slack
+cd mcp-servers/slack
 npm install
 npm run build
 ```
 
-### 2. Slack App 생성 및 설정
+## Codex CLI 설정
 
-1. [Slack API](https://api.slack.com/apps)에서 새 App을 생성합니다.
-2. **OAuth & Permissions → Bot Token Scopes**에서 아래 [필요 권한](#필요한-bot-token-scopes)을 추가합니다.
-3. App을 워크스페이스에 설치하고 **Bot User OAuth Token** (`xoxb-...`)을 복사합니다.
-4. Slack에서 봇을 사용할 채널에 `/invite @봇이름`으로 봇을 초대합니다.
-5. 해당 채널의 **채널 ID**를 확인합니다 (채널 이름 우클릭 → 링크 복사 → 마지막 경로).
+`~/.codex/config.toml`:
 
-### 3. 연결 테스트
-
-```bash
-# .env 파일 생성
-cp .env.example .env
-# .env 파일에 실제 토큰과 채널 ID 입력 후:
-
-npx tsx src/test.ts
+```toml
+[mcp_servers.slack]
+command = "node"
+args = ["C:/path/to/SlackCodexAgent/mcp-servers/slack/dist/wrapper.js"]
+env = { SLACK_BOT_TOKEN = "xoxb-your-bot-token", SLACK_DEFAULT_CHANNEL = "C0123456789", MCP_STATE_DIR = "C:/path/to/SlackCodexAgent/mcp-servers/slack", COST_REPORT_PROVIDER = "openai", OPENAI_ADMIN_KEY = "sk-admin-..." }
+tool_timeout_sec = 300
+required = true
 ```
 
-테스트가 통과하면 다음 출력이 나타납니다:
+여러 채널을 채널별 워크스페이스로 분리 운영하려면 루트 스크립트를 사용하세요:
 
-```
-═══════════════════════════════════════
-  Slack MCP Server - 연결 테스트
-═══════════════════════════════════════
-
-1️⃣  Bot 인증 확인...       ✅ 인증 성공
-2️⃣  채널 접근 확인...       ✅ 채널: #your-channel
-3️⃣  메시지 전송 테스트...   ✅ 메시지 전송 성공
-4️⃣  메시지 읽기 테스트...   ✅ 최근 3개 메시지 읽기 성공
-5️⃣  리액션 테스트...        ✅ 리액션 추가 성공
-
-═══════════════════════════════════════
-  ✅ 모든 테스트 통과!
-═══════════════════════════════════════
+```powershell
+pwsh -File .\scripts\setup-channel-workspaces.ps1
 ```
 
-### 4. Claude Code MCP 서버 등록
+이 스크립트는 채널별 `.codex/config.toml`과 `MCP_STATE_DIR` 분리 경로를 자동 생성합니다.
+기본값은 공개채널 자동 발견이며, OpenAI 비용 리포트 설정을 함께 넣습니다.
+워크스페이스의 `start-codex.ps1`는 `slack-loop` 프롬프트를 자동으로 넣어 Slack 루프를 즉시 시작합니다.
 
-프로젝트의 `.claude/settings.json` 또는 사용자 전역 설정 `~/.claude.json`에 추가합니다:
+## 중요한 설정
 
-```json
-{
-  "mcpServers": {
-    "slack": {
-      "command": "node",
-      "args": ["path/to/slack-mcp-server/dist/wrapper.js"],
-      "env": {
-        "SLACK_BOT_TOKEN": "xoxb-your-bot-token",
-        "SLACK_DEFAULT_CHANNEL": "C채널ID"
-      }
-    }
-  }
-}
-```
-
-> **개발 중**에는 빌드 없이 `tsx`로 직접 실행 가능:
-> ```json
-> {
->   "mcpServers": {
->     "slack": {
->       "command": "npx",
->       "args": ["tsx", "path/to/slack-mcp-server/src/index.ts"],
->       "env": {
->         "SLACK_BOT_TOKEN": "xoxb-your-bot-token",
->         "SLACK_DEFAULT_CHANNEL": "C채널ID",
->         "BG_POLL_INTERVAL": "10000"
->       }
->     }
->   }
-> }
-> ```
->
-> **wrapper.js 없이** 직접 실행 시 `slack_reload`은 사용할 수 없지만 다른 모든 기능은 동일하게 동작합니다:
-> ```json
-> {
->   "mcpServers": {
->     "slack": {
->       "command": "node",
->       "args": ["path/to/slack-mcp-server/dist/index.js"],
->       "env": {
->         "SLACK_BOT_TOKEN": "xoxb-your-bot-token",
->         "SLACK_DEFAULT_CHANNEL": "C채널ID"
->       }
->     }
->   }
-> }
-> ```
-
-### 5. (선택) 승인 훅 설정
-
-위험한 Bash 명령, MCP 도구, 권한 요청을 실행하기 전에 Slack에서 사용자 승인을 요청하는 훅입니다.
-
-**지원 훅 이벤트**: `PreToolUse` (Bash 명령 + MCP 도구), `PermissionRequest` (권한 요청)
-
-**안전 명령 자동 바이패스**: `cargo`, `npm`, `node`, `git status/diff/log/add/commit`, `echo`, `cat`, `head`, `tail`, `wc`, `find`, `ls` 등 ~30종 패턴은 Slack 승인 없이 자동 허용
-
-`.claude/settings.json`에 추가:
-
-```json
-{
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node path/to/slack-mcp-server/dist/approval-hook.js"
-          }
-        ]
-      }
-    ],
-    "PermissionRequest": [
-      {
-        "matcher": "",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node path/to/slack-mcp-server/dist/approval-hook.js"
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
-위험 명령 감지 시 Slack 채널에 승인 요청이 전송됩니다:
-
-- 🚨 **DANGEROUS** (데이터 삭제, 강제 푸시 등) / ⚠️ **Approval Required** (일반 위험 명령)
-- ✅ 리액션 또는 스레드에 `y` → **승인** (명령 실행)
-- ❌ 리액션 또는 스레드에 `n` → **거부** (명령 차단)
-- 타임아웃 (기본 120초) → **자동 거부**
-- 오류 발생 시 → 기본 권한 시스템으로 폴백 (하드 거부 대신)
-
-## 필요한 Bot Token Scopes
-
-Slack App → OAuth & Permissions → Bot Token Scopes:
-
-| Scope | 용도 | 필요 기능 |
-|-------|------|-----------|
-| `chat:write` | 메시지 전송 | 전체 |
-| `chat:write.customize` | 에이전트 역할별 이름/아이콘으로 전송 | 팀 관리 |
-| `channels:history` | 공개 채널 메시지 읽기 | 전체 |
-| `groups:history` | 비공개 채널 메시지 읽기 | 비공개 채널 사용 시 |
-| `reactions:write` | 리액션 추가 (수신 확인 👀, 완료 ✅) | 전체 |
-| `reactions:read` | 리액션 읽기 (승인 훅의 승인/거부 확인) | 승인 훅 |
-| `channels:read` | 공개 채널 목록 조회 | `slack_list_channels` |
-| `groups:read` | 비공개 채널 목록 조회 | `slack_list_channels` |
-| `channels:manage` | 채널 생성, 주제 설정, 아카이브 | 팀 관리 |
-| `channels:join` | 채널 자동 참가 | 팀 관리 |
-| `users:read` | 사용자 정보 조회 | 봇 ID 자동 감지 |
-| `files:write` | 코드/로그 파일 업로드 | `slack_upload_snippet`, `slack_send_code`, 긴 메시지 자동 업로드 |
-| `pins:write` | 메시지 고정/해제 | `slack_pin_message` |
-| `im:write` | DM 채널 열기 + 전송 | `slack_send_dm` |
-
-> **최소 구성** (기본 통신만): `chat:write`, `channels:history`, `reactions:write`, `users:read`
->
-> **팀 관리 추가**: + `chat:write.customize`, `channels:manage`, `channels:join`
->
-> **팀 보고 + 승인 기능**: + `reactions:read` (승인 리액션 감지)
->
-> **승인 훅 추가**: + `reactions:read`
->
-> **대시보드/DM 추가**: + `pins:write`, `im:write`
-
-## 제공 도구 (49개)
-
-### 기본 커뮤니케이션 + 응답 (10개)
-
-| 도구 | 설명 |
-|------|------|
-| `slack_send_message` | 채널에 메시지 전송 (긴 메시지 자동 분할/파일 업로드) |
-| `slack_respond` | 자동 라우팅 응답 — thread_ts 유무로 스레드/채널 자동 관단 (reply_mode 지원) |
-| `slack_update_message` | 보낸 메시지 수정 (진행 상태 업데이트, 오타 수정) |
-| `slack_read_messages` | 채널의 최근 메시지 읽기 |
-| `slack_reply_thread` | 스레드에 답장 |
-| `slack_add_reaction` | 이모지 리액션 추가 |
-| `slack_list_channels` | 접근 가능한 채널 목록 조회 |
-| `slack_get_thread` | 스레드 전체 읽기 |
-| `slack_reload` | MCP 서버 핫 리로드 (TypeScript 빌드 + 재시작, wrapper.js 필요) |
-| `slack_inbox_status` | 인박스 진단 — 커서, 미읽 건수, 감시 스레드, 건강 상태 확인 |
-
-### 컨텐츠 처리 (2개)
-
-| 도구 | 설명 |
-|------|------|
-| `slack_upload_snippet` | 코드/로그를 파일로 업로드 (길이 제한 없음) |
-| `slack_send_code` | 코드 블록 전송 (syntax highlight, 긴 코드는 자동 파일 업로드) |
-
-### 명령 루프 + 인박스 (3개)
-
-| 도구 | 설명 |
-|------|------|
-| `slack_command_loop` | Slack에서 사용자 명령 대기 루프 (백그라운드 폴러 데이터 우선 사용, 스레드 감시 지원) |
-| `slack_check_inbox` | SQLite 인박스에서 미읽 메시지 확인 (fresh=true로 즉시 폴링 가능) |
-| `slack_wait_for_reply` | 스레드/채널에서 새 메시지 대기 |
-
-### 에이전트 팀 관리 (11개)
-
-| 도구 | 설명 |
-|------|------|
-| `slack_team_create` | 팀 전용 채널 생성 + 초기 멤버 등록 (이름 충돌 시 기존 채널 재사용) |
-| `slack_team_register` | 기존 팀에 새 멤버 추가 |
-| `slack_team_send` | 페르소나 이름/아이콘으로 메시지 전송 (@멘션 → 멘션 큐 저장) |
-| `slack_team_read` | 팀 채널 메시지 읽기 (sender 필터 가능) |
-| `slack_team_wait` | 팀 채널에서 새 메시지 대기 (sender/keyword 필터) |
-| `slack_team_thread` | 팀 스레드 읽기/답장 |
-| `slack_team_status` | 팀 현황/멤버 목록 조회 |
-| `slack_team_broadcast` | 팀 전체 브로드캐스트 |
-| `slack_team_report` | 팀원이 메인 채널 + 팀 채널에 작업 상황 보고 (팀 메모리 없을 시 SQLite fallback) |
-| `slack_team_close` | 채널 아카이브 + 최종 요약 + 태스크 일괄 완료 |
-| `slack_mention_check` | @멘션 수신 확인 — 멤버 ID·역할·페르소나 이름으로 멘션 큐 조회 (peek 모드 지원) |
-
-### 팀 컨텍스트 관리 (7개)
-
-> SQLite 기반 영구 저장소. 컨텍스트 압축(compaction) 후에도 유지되어 **~92% 토큰 절감**.
-
-| 도구 | 설명 |
-|------|------|
-| `slack_team_assign_task` | 구조화된 태스크 할당 (의존성 DAG, 자동 블로킹/언블로킹) |
-| `slack_team_update_task` | 태스크 상태 변경 + 완료 시 의존 태스크 자동 unblock |
-| `slack_team_list_tasks` | 태스크 목록 조회 (에이전트/상태/트랙 필터) |
-| `slack_team_save_context` | 에이전트 컨텍스트 SQLite 저장 (압축 전 호출) |
-| `slack_team_get_context` | **압축 후 즉시 복구** — 태스크 + 결정 + 스냅샷 원샷 반환 |
-| `slack_team_log_decision` | 의사결정 영구 기록 (승인/설계/우선순위/차단) |
-| `slack_team_decisions` | 의사결정 이력 조회 (중복 질문/승인 방지) |
-
-### 승인/확인 (1개)
-
-| 도구 | 설명 |
-|------|------|
-| `slack_request_approval` | 사용자에게 승인 요청 후 ✅/❌ 대기 (결과 자동 의사결정 기록) |
-
-### 파일 전송 (2개)
-
-| 도구 | 설명 |
-|------|------|
-| `slack_download_file` | Slack 파일을 로컬에 다운로드 |
-| `slack_upload_file` | 로컬 파일을 Slack에 업로드 |
-
-### 상태 관리 + 비용 (3개)
-
-| 도구 | 설명 |
-|------|------|
-| `slack_save_state` | 루프/팀 상태를 파일에 저장 (세션 복구용) |
-| `slack_load_state` | 저장된 상태 복원 + 팀 컨텍스트 요약 포함 |
-| `slack_cost_report` | ccusage로 Claude Code 토큰/비용 보고 (일별/월별) |
-
-### 대시보드 + 운영 (10개)
-
-| 도구 | 설명 |
-|------|------|
-| `slack_progress_dashboard` | 팀 작업 진행률 시각적 대시보드 (진행 바, 에이전트 상태, Rate Limiter 메트릭) |
-| `slack_heartbeat` | 에이전트 생존 신호(하트비트) 전송 |
-| `slack_heartbeat_status` | 모든 에이전트 하트비트 상태 조회 + 무응답 감지 알림 |
-| `slack_thread_summary` | 긴 스레드 자동 요약 (주요 메시지 추출, 참여자 통계) |
-| `slack_search_inbox` | 인박스 메시지 FTS5 전문검색 |
-| `slack_pin_message` | 메시지 고정/해제 |
-| `slack_send_dm` | 다이렉트 메시지(DM) 전송 |
-| `slack_schedule_message` | 예약 시간에 메시지 전송 (리마인더, 정기 보고) |
-| `slack_team_request_permission` | 팀원→리더 권한 요청 + 리액션/텍스트 응답 대기 |
-| `slack_list_permissions` | 대기 중인 권한 요청 목록 조회 |
-
-## 사용 예시
-
-### 1. Slack 원격 제어 (기본)
-
-```
-Agent: slack_command_loop()                        # 명령 대기
-User (Slack): "에러 원인 찾아줘"
-Agent: slack_add_reaction(ts, "eyes")              # 수신 확인
-Agent: (코드 분석 수행)
-Agent: slack_reply_thread(ts, "원인: ...")          # 결과 보고
-Agent: slack_add_reaction(ts, "white_check_mark")  # 완료
-Agent: slack_command_loop(since_ts=ts)              # 다음 명령 대기
-```
-
-### 2. 피드백 대기
-
-```
-Agent: slack_send_message("작업 완료. 검토 부탁드립니다.")
-Agent: slack_wait_for_reply(timeout=120)            # 사용자 피드백 대기
-Agent: (피드백 수신 후 반영)
-```
-
-### 3. 에이전트 팀 워크플로우
-
-```
-── 팀 생성 ──
-slack_team_create(
-  team_id: "T12",
-  team_name: "Feature X 구현",
-  members: [
-    { id: "lead", role: "lead", agent_type: "planner" },
-    { id: "sub-leader-A", role: "sub-leader", agent_type: "planner", track: "A" },
-    { id: "worker-A", role: "implementer", agent_type: "implementer", track: "A" },
-    { id: "sub-leader-B", role: "sub-leader", agent_type: "planner", track: "B" },
-    { id: "worker-B", role: "implementer", agent_type: "implementer", track: "B" }
-  ]
-)
-
-── 구조화된 태스크 할당 (SQLite 영구 저장) ──
-slack_team_assign_task(
-  team_id: "T12", task_id: "T1",
-  title: "OrderValidator 구현",
-  description: "주문 유효성 검증기 구현 + 단위 테스트",
-  assigned_to: "worker-A", assigned_by: "sub-leader-A",
-  track: "A"
-)
-slack_team_assign_task(
-  team_id: "T12", task_id: "T2",
-  title: "OrderExecutor 구현",
-  description: "주문 실행기. T1 완료 후 시작",
-  assigned_to: "worker-A", assigned_by: "sub-leader-A",
-  dependencies: ["T1"]   # T1 완료까지 자동 대기
-)
-
-── 태스크 완료 보고 (자동으로 T2 unblock) ──
-slack_team_update_task(
-  team_id: "T12", task_id: "T1",
-  status: "done",
-  result_summary: "OrderValidator 구현 완료. 15개 테스트 통과.",
-  sender: "worker-A"
-)
-
-── 컨텍스트 압축 전 저장 ──
-slack_team_save_context(
-  team_id: "T12", agent_id: "worker-A",
-  current_task_id: "T2",
-  context: {
-    goal: "OrderExecutor 구현",
-    progress: "30% — 기본 구조 완성, 에러 핸들링 작업 중",
-    notes: "T1의 ValidationResult 타입을 재사용",
-    next_steps: ["retry 로직 추가", "통합 테스트"]
-  }
-)
-
-── [컨텍스트 압축 발생] ──
-
-── 압축 후 즉시 복구 (Slack 히스토리 재읽기 불필요!) ──
-slack_team_get_context(team_id: "T12", agent_id: "worker-A")
-→ 태스크 목록 + 저장된 컨텍스트 + 의사결정 이력 원샷 반환
-
-── 의사결정 기록 (중복 승인 요청 방지) ──
-slack_team_log_decision(
-  team_id: "T12", decision_type: "design",
-  question: "에러 타입을 enum vs trait object 중 어떤 것으로?",
-  answer: "trait object — 확장성 우선",
-  decided_by: "lead"
-)
-
-── 팀 종료 ──
-slack_team_close(team_id: "T12", summary: "기능 구현 완료. 15개 테스트 통과.")
-```
-
-**Slack에서 사용자가 보는 모습:**
-
-```
-#team-t12 채널:
-  🚀 팀 T12 활성화: Feature X 구현
-  멤버 (5명):
-    👑 lead — planner
-    🎯 sub-leader-A — planner [Track A]
-    🔨 worker-A — implementer [Track A]
-    🎯 sub-leader-B — planner [Track B]
-    🔨 worker-B — implementer [Track B]
-
-  🔨 *worker-A* [A] ✅
-  구현 완료
-
-  📢 *[BROADCAST]* 👑 *lead*
-  Track A 완료. Track B 시작 가능.
-
-  🎉 팀 T12 작업 완료
-  요약: 기능 구현 완료. 15개 테스트 통과.
-
-#your-main-channel (메인 채널):
-  ✅ *[T12]* 🔨 *worker-A* [A] — 완료
-  OrderValidator 구현 + 테스트 15개 통과
-
-  🔔 *[승인 요청]* DB 스키마 변경 필요
-  요청자: 🔨 *worker-A* [A] (팀 *T12*)
-  orders 테이블에 컬럼 추가가 필요합니다...
-  ✅ 승인 | ❌ 거부
-  ⏳ 300초 후 타임아웃
-```
-
-### 4. 위험 명령 승인
-
-```
-Agent가 `git push origin main` 실행 시도
-  ↓
-Slack에 승인 요청 메시지 게시:
-  ⚠️ Approval Required
-  ```git push origin main```
-  ✅ react to approve  |  ❌ react to deny
-  ⏳ auto-deny in 120s
-  ↓
-사용자가 ✅ 리액션 → 명령 실행
-사용자가 ❌ 리액션 → 명령 차단
-```
-
-## 긴 메시지 자동 처리
-
-MCP 서버는 메시지 길이에 따라 최적의 전송 방식을 자동 선택합니다:
-
-| 길이 | 처리 방식 |
-|------|-----------|
-| ~3,900자 | 일반 메시지로 전송 |
-| 3,900~8,000자 | 여러 메시지로 분할 전송 |
-| 8,000자~ | Slack 파일(snippet)로 업로드 |
+- `tool_timeout_sec`는 `300` 이상으로 설정하세요.
+- `slack_command_loop`, `slack_request_approval`는 장시간 폴링이 필요합니다.
+- Windows에서는 경로를 `C:/...` 형식으로 지정하는 것을 권장합니다.
+- `approval-hook.ts`는 Codex CLI에서 사용하지 않는 레거시 파일입니다.
+- 공개채널 자동 참가가 기본 활성화되어 새 공개채널을 주기적으로 자동 join합니다.
 
 ## 환경 변수
 
-| 변수 | 필수 | 설명 |
-|------|------|------|
-| `SLACK_BOT_TOKEN` | ✅ | Slack Bot User OAuth Token (`xoxb-...`) |
-| `SLACK_DEFAULT_CHANNEL` | 권장 | 기본 채널 ID (`C0123456789`) |
-| `SLACK_BOT_USER_ID` | - | 봇 User ID (미설정 시 자동 감지) |
-| `SLACK_APPROVAL_TIMEOUT` | - | 승인 훅 타임아웃 초 (기본: 120) |
-| `BG_POLL_INTERVAL` | - | 백그라운드 폴러 간격 ms (기본: 10000 = 10초) |
+- `SLACK_BOT_TOKEN` (필수): Slack Bot User OAuth Token (`xoxb-...`)
+- `SLACK_DEFAULT_CHANNEL` (권장): 기본 채널 ID
+- `MCP_STATE_DIR` (선택): 상태/DB/다운로드 저장 경로
+- `COST_REPORT_PROVIDER` (권장): `openai`
+- `OPENAI_ADMIN_KEY` (권장): OpenAI Usage API용 `sk-admin-...`
+- `BG_POLL_INTERVAL` (선택): 백그라운드 폴링 간격(ms)
+- `AUTO_JOIN_PUBLIC_CHANNELS` (선택, 기본 `true`): 공개채널 자동 join on/off
+- `AUTO_JOIN_INTERVAL_MS` (선택, 기본 `300000`): 자동 join 스캔 주기(ms)
+- `AUTO_JOIN_MAX_PER_CYCLE` (선택, 기본 `50`): 사이클당 최대 join 수
+- `AUTO_JOIN_DELAY_MS` (선택, 기본 `250`): join 사이 지연(ms)
 
-## 상태 관리 + 영구 컨텍스트
+## 비용 리포트
 
-### 파일 기반 상태 (state.json)
-- **루프 상태**: 활성 여부, 채널, 마지막 처리 ts, 작업 컨텍스트
-- **팀 레지스트리**: 팀 ID, 채널, 멤버 목록 및 상태
+`slack_cost_report` 권장 설정:
 
-### SQLite 영구 저장소 (slack_mcp.db)
-
-| 테이블 | 용도 | 생존 범위 |
-|--------|------|----------|
-| `inbox` | 채널별 메시지 인박스 + 읽음 상태 | 7일 (자동 정리) |
-| `channel_cursors` | 채널별 마지막 읽은 위치 | 영구 |
-| `watched_threads` | 봇 메시지 스레드 감시 (답글 감지용) | 48시간 (자동 정리) |
-| `team_tasks` | 구조화된 태스크 (상태, 의존성, 결과 요약) | 영구 |
-| `agent_context` | 에이전트별 컨텍스트 스냅샷 | 영구 |
-| `team_decisions` | 의사결정 이력 (승인, 설계, 우선순위) | 영구 |
-| `cost_reports` | Claude Code 비용 보고 이력 | 영구 |
-| `agent_heartbeats` | 에이전트 생존 신호 추적 | 영구 |
-| `scheduled_messages` | 예약 메시지 기록 | 영구 |
-| `permission_requests` | 팀 권한 요청 이력 | 영구 |
-| `kv_store` | 범용 키-값 저장소 (멘션 큐 등) | 영구 |
-
-### 컨텍스트 압축(Compaction) 복구 흐름
-
-```
-압축 전:
-  slack_team_save_context(context: { goal, progress, notes, next_steps })
-  slack_save_state(task_context: "현재 작업 설명")
-
-압축 후 (즉시 복구 — Slack 히스토리 재읽기 불필요):
-  slack_load_state()           → 팀 구조 + 태스크 현황 요약
-  slack_team_get_context()     → 내 태스크 + 결정 이력 + 컨텍스트 스냅샷
-  slack_command_loop(since_ts) → 루프 재개
+```bash
+COST_REPORT_PROVIDER=openai
+OPENAI_ADMIN_KEY=sk-admin-...
 ```
 
-### 토큰 절감 효과 (7에이전트, 50메시지, 2.5회 압축 기준)
+## 제공 도구
 
-| 지표 | Slack만 사용 | SQLite 컨텍스트 | 절감 |
-|------|-------------|----------------|------|
-| 세션 토큰 | ~1.2M | ~98K | **92%** |
-| 압축 후 복구 | 30-60초 | 2-5초 | **95%** |
-| Opus 비용/세션 | ~$18 | ~$1.50 | **$16.50** |
+총 49개 도구를 제공합니다.
 
-## Claude Code 커스텀 커맨드 (선택)
+- 기본 통신 + 응답
+- 명령 루프 + 인박스
+- 팀 관리 + 팀 컨텍스트
+- 승인 + 파일
+- 상태 + 비용
+- 대시보드 + 운영
 
-프로젝트의 `.claude/commands/` 디렉토리에 아래 파일을 추가하면 슬래시 커맨드를 사용할 수 있습니다.
+## App-Server Approval Bridge (Experimental)
 
-### `/slack-loop`
+`codex app-server` 프로토콜에서 오는 승인/입력 요청을 Slack으로 처리하려면:
 
-Slack 명령 대기 루프 모드에 진입합니다. 사용자가 Slack에 입력하는 명령을 읽고, 실행하고, 결과를 스레드로 보고하는 과정을 반복합니다.
+```bash
+cd mcp-servers/slack
+npm run build
+npm run app-server-bridge
+```
 
-- compact/재시작 후 자동으로 이전 상태를 복구
-- `종료`, `exit`, `quit`, `stop` 명령으로 루프 종료
+필수 환경변수:
+- `SLACK_BOT_TOKEN`
+- `APP_SERVER_APPROVAL_CHANNEL` 또는 `SLACK_DEFAULT_CHANNEL`
 
-### `/slack-team-resume`
-
-compact 또는 재시작 후 에이전트 팀 조율을 복구합니다.
-
-- Slack 채널 메시지 히스토리를 진실의 원천(source of truth)으로 사용
-- sub-agent가 독립적으로 계속 실행되는 경우에도 상태를 올바르게 추적
-
-## 문제 해결
-
-| 증상 | 해결 |
-|------|------|
-| `channel_not_found` | 채널 ID 확인 (이름이 아닌 `C...` 형식의 ID 필요) |
-| `not_in_channel` | Slack에서 `/invite @봇이름` 실행 |
-| `missing_scope` | Slack App에 필요한 Bot Token Scope 추가 후 재설치 |
-| `invalid_auth` | `SLACK_BOT_TOKEN` 값 확인 |
-| 팀 채널 생성 실패 | `channels:manage` scope 확인 |
-| 에이전트 이름/아이콘 미표시 | `chat:write.customize` scope 확인 |
-| 파일 업로드 실패 | `files:write` scope 확인 |
-| 승인 훅 리액션 감지 안됨 | `reactions:read` scope 확인 |
-
-## 라이선스
-
-MIT
+옵션:
+- `APP_SERVER_APPROVAL_TIMEOUT_SEC` (기본 300)
+- `APP_SERVER_APPROVAL_POLL_MS` (기본 3000)

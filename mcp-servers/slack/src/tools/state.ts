@@ -6,7 +6,7 @@ import { z } from "zod";
 import { execSync } from "node:child_process";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type {
-  LoopState, CcusageDailyResult, CcusageMonthlyResult, CcusageTotals,
+  LoopState, CcusageDailyEntry, CcusageMonthlyEntry, CcusageDailyResult, CcusageMonthlyResult, CcusageTotals,
 } from "../types.js";
 import { SLACK_DEFAULT_CHANNEL, STATE_FILE } from "../types.js";
 import { teams, loadState, saveState, saveTeamsToState, restoreTeamsFromState, agentIdentity } from "../state.js";
@@ -23,6 +23,189 @@ function runCcusage(args: string[]): string {
     stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, NO_COLOR: "1" },
   }).trim();
+}
+
+type CostProvider = "ccusage" | "openai";
+
+interface UnifiedCostData {
+  provider: CostProvider;
+  totals: CcusageTotals;
+  daily: CcusageDailyEntry[];
+  monthly: CcusageMonthlyEntry[];
+}
+
+function getCostProvider(): CostProvider {
+  const raw = (process.env.COST_REPORT_PROVIDER || process.env.COST_PROVIDER || "ccusage").toLowerCase();
+  return raw === "openai" ? "openai" : "ccusage";
+}
+
+function parseYmd(ymd: string, endOfDay = false): number {
+  if (!/^\d{8}$/.test(ymd)) {
+    throw new Error(`날짜 형식이 올바르지 않습니다: ${ymd} (YYYYMMDD 필요)`);
+  }
+  const y = Number(ymd.slice(0, 4));
+  const m = Number(ymd.slice(4, 6)) - 1;
+  const d = Number(ymd.slice(6, 8));
+  const dt = endOfDay
+    ? new Date(Date.UTC(y, m, d, 23, 59, 59))
+    : new Date(Date.UTC(y, m, d, 0, 0, 0));
+  return Math.floor(dt.getTime() / 1000);
+}
+
+function dayKeyFromUnix(ts: number): string {
+  return new Date(ts * 1000).toISOString().slice(0, 10);
+}
+
+function monthKeyFromDay(day: string): string {
+  return day.slice(0, 7);
+}
+
+function asNumber(v: unknown): number {
+  return typeof v === "number" && Number.isFinite(v) ? v : 0;
+}
+
+function extractUsdAmount(row: Record<string, unknown>): number {
+  const amount = row.amount;
+  if (typeof amount === "number") return amount;
+  if (amount && typeof amount === "object") {
+    const obj = amount as Record<string, unknown>;
+    const value = obj.value;
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+  }
+
+  const direct = row.cost_usd ?? row.usd ?? row.total_cost;
+  return asNumber(direct);
+}
+
+async function runOpenAIUsageAPI(since?: string, until?: string, todayOnly = false): Promise<UnifiedCostData> {
+  const adminKey = process.env.OPENAI_ADMIN_KEY;
+  if (!adminKey) {
+    throw new Error("OPENAI_ADMIN_KEY가 설정되지 않았습니다. OpenAI Usage API는 sk-admin- 키가 필요합니다.");
+  }
+  if (!adminKey.startsWith("sk-admin-")) {
+    throw new Error("OPENAI_ADMIN_KEY 형식이 올바르지 않습니다. OpenAI Usage API에는 sk-admin- 키만 사용할 수 있습니다.");
+  }
+
+  const now = new Date();
+  const today = now.toISOString().slice(0, 10).replace(/-/g, "");
+  const from = todayOnly ? today : (since || "19700101");
+  const to = todayOnly ? today : (until || today);
+  const startTime = parseYmd(from, false);
+  const endTime = parseYmd(to, true);
+
+  const params = new URLSearchParams({
+    start_time: String(startTime),
+    end_time: String(endTime),
+    limit: "1000",
+  });
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 30_000);
+  let payload: unknown;
+  try {
+    const res = await fetch(`https://api.openai.com/v1/organization/costs?${params.toString()}`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${adminKey}`,
+        "Content-Type": "application/json",
+      },
+      signal: ctrl.signal,
+    });
+    if (!res.ok) {
+      const bodyText = await res.text();
+      throw new Error(`OpenAI Usage API 실패 (${res.status}): ${bodyText}`);
+    }
+    payload = await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const root = payload && typeof payload === "object" ? payload as Record<string, unknown> : {};
+  const rowsRaw = Array.isArray(root.data)
+    ? root.data
+    : (Array.isArray(root.results) ? root.results : []);
+
+  const dailyByKey = new Map<string, { totalCost: number; modelCosts: Map<string, number> }>();
+  const monthlyByKey = new Map<string, { totalCost: number; modelCosts: Map<string, number> }>();
+  const totals: CcusageTotals = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheCreationTokens: 0,
+    cacheReadTokens: 0,
+    totalCost: 0,
+    totalTokens: 0,
+  };
+
+  for (const row of rowsRaw) {
+    if (!row || typeof row !== "object") continue;
+    const rec = row as Record<string, unknown>;
+    const tsStart = asNumber(rec.time_start);
+    const tsEnd = asNumber(rec.time_end);
+    const ts = tsStart || tsEnd || Math.floor(Date.now() / 1000);
+    const day = dayKeyFromUnix(ts);
+    const month = monthKeyFromDay(day);
+
+    const modelNameRaw = rec.line_item ?? rec.model ?? rec.model_name ?? "unknown";
+    const modelName = typeof modelNameRaw === "string" ? modelNameRaw : "unknown";
+    const usd = extractUsdAmount(rec);
+
+    totals.totalCost += usd;
+
+    const dayBucket = dailyByKey.get(day) || { totalCost: 0, modelCosts: new Map<string, number>() };
+    dayBucket.totalCost += usd;
+    dayBucket.modelCosts.set(modelName, (dayBucket.modelCosts.get(modelName) || 0) + usd);
+    dailyByKey.set(day, dayBucket);
+
+    const monthBucket = monthlyByKey.get(month) || { totalCost: 0, modelCosts: new Map<string, number>() };
+    monthBucket.totalCost += usd;
+    monthBucket.modelCosts.set(modelName, (monthBucket.modelCosts.get(modelName) || 0) + usd);
+    monthlyByKey.set(month, monthBucket);
+  }
+
+  const toBreakdowns = (modelCosts: Map<string, number>) =>
+    [...modelCosts.entries()].map(([modelName, cost]) => ({
+      modelName,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheCreationTokens: 0,
+      cacheReadTokens: 0,
+      cost,
+    }));
+
+  const daily: CcusageDailyEntry[] = [...dailyByKey.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([date, info]) => ({
+      date,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheCreationTokens: 0,
+      cacheReadTokens: 0,
+      totalTokens: 0,
+      totalCost: info.totalCost,
+      modelsUsed: [...info.modelCosts.keys()],
+      modelBreakdowns: toBreakdowns(info.modelCosts),
+    }));
+
+  const monthly: CcusageMonthlyEntry[] = [...monthlyByKey.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([month, info]) => ({
+      month,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheCreationTokens: 0,
+      cacheReadTokens: 0,
+      totalTokens: 0,
+      totalCost: info.totalCost,
+      modelsUsed: [...info.modelCosts.keys()],
+      modelBreakdowns: toBreakdowns(info.modelCosts),
+    }));
+
+  return {
+    provider: "openai",
+    totals,
+    daily,
+    monthly,
+  };
 }
 
 function formatTokenK(n: number): string {
@@ -43,6 +226,9 @@ function shortModel(name: string): string {
   if (name.includes("opus-4-5")) return "Opus 4.5";
   if (name.includes("sonnet-4-5")) return "Sonnet 4.5";
   if (name.includes("haiku-4-5")) return "Haiku 4.5";
+  if (name.includes("gpt-4.1")) return "GPT-4.1";
+  if (name === "o3" || name.includes("o3-")) return "o3";
+  if (name === "o4-mini" || name.includes("o4-mini-")) return "o4-mini";
   return name.replace(/^claude-/, "").replace(/-\d{8}$/, "");
 }
 
@@ -143,7 +329,7 @@ export function registerStateTools(server: McpServer): void {
 
   server.tool(
     "slack_cost_report",
-    "ccusage를 사용하여 Claude Code 토큰 사용량/비용을 Slack에 보고합니다. 로컬 JSONL 로그에서 정확한 데이터를 읽어옵니다. report_type을 지정하여 일별/월별 리포트를 선택할 수 있습니다.",
+    "토큰 사용량/비용을 Slack에 보고합니다. report_type을 지정해 일별/월별 리포트를 선택할 수 있으며, COST_REPORT_PROVIDER(ccusage/openai) 설정에 따라 데이터 소스를 자동 선택합니다.",
     {
       report_type: z.enum(["daily", "monthly"]).default("daily").describe("리포트 유형: daily(일별) 또는 monthly(월별)"),
       since: z.string().optional().describe("시작일 (YYYYMMDD). 미지정시 전체"),
@@ -159,33 +345,55 @@ export function registerStateTools(server: McpServer): void {
       const ch = channel || SLACK_DEFAULT_CHANNEL;
       if (!ch) throw new Error("채널이 지정되지 않았습니다.");
 
-      const ccArgs = [report_type, "--json"];
-      if (today_only) {
-        const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-        ccArgs.push("--since", todayStr, "--until", todayStr);
-      } else {
-        if (since) ccArgs.push("--since", since);
-        if (until) ccArgs.push("--until", until);
-      }
+      const provider = getCostProvider();
+      let unified: UnifiedCostData;
 
-      let rawJson: string;
-      try {
-        rawJson = runCcusage(ccArgs);
-      } catch (e: unknown) {
-        const errMsg = e instanceof Error ? e.message : String(e);
-        return {
-          content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: `ccusage 실행 실패: ${errMsg}` }) }],
+      if (provider === "openai") {
+        try {
+          unified = await runOpenAIUsageAPI(since, until, today_only);
+        } catch (e: unknown) {
+          const errMsg = e instanceof Error ? e.message : String(e);
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: `OpenAI Usage API 실패: ${errMsg}` }) }],
+          };
+        }
+      } else {
+        const ccArgs = [report_type, "--json"];
+        if (today_only) {
+          const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+          ccArgs.push("--since", todayStr, "--until", todayStr);
+        } else {
+          if (since) ccArgs.push("--since", since);
+          if (until) ccArgs.push("--until", until);
+        }
+
+        let rawJson: string;
+        try {
+          rawJson = runCcusage(ccArgs);
+        } catch (e: unknown) {
+          const errMsg = e instanceof Error ? e.message : String(e);
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify({ ok: false, error: `ccusage 실행 실패: ${errMsg}` }) }],
+          };
+        }
+
+        const data = JSON.parse(rawJson);
+        unified = {
+          provider: "ccusage",
+          totals: data.totals as CcusageTotals,
+          daily: ((data as CcusageDailyResult).daily || []),
+          monthly: ((data as CcusageMonthlyResult).monthly || []),
         };
       }
 
-      const data = JSON.parse(rawJson);
-      const totals: CcusageTotals = data.totals;
+      const totals: CcusageTotals = unified.totals;
 
       const emoji = costEmoji(totals.totalCost);
       const formatUsd = (n: number) => `$${n.toFixed(2)}`;
+      const providerLabel = unified.provider === "openai" ? "OpenAI Usage API" : "ccusage";
 
       const lines: string[] = [
-        `${emoji} *Claude Code 비용 리포트* (ccusage)`,
+        `${emoji} *AI 비용 리포트* (${providerLabel})`,
         "",
         `💵 *총 비용:* ${formatUsd(totals.totalCost)}`,
         `📊 *총 토큰:* ${formatTokenK(totals.totalTokens)}`,
@@ -195,7 +403,7 @@ export function registerStateTools(server: McpServer): void {
       ];
 
       if (report_type === "daily") {
-        const entries = (data as CcusageDailyResult).daily;
+        const entries = unified.daily;
         if (entries.length > 0) {
           const first = entries[0].date;
           const last = entries[entries.length - 1].date;
@@ -213,7 +421,7 @@ export function registerStateTools(server: McpServer): void {
           }
         }
       } else {
-        const entries = (data as CcusageMonthlyResult).monthly;
+        const entries = unified.monthly;
         if (entries.length > 0) {
           lines.splice(1, 0, `📅 ${entries[0].month} ~ ${entries[entries.length - 1].month} (${entries.length}개월)`);
           if (entries.length > 1) {
@@ -228,8 +436,8 @@ export function registerStateTools(server: McpServer): void {
 
       if (breakdown) {
         const entries = report_type === "daily"
-          ? (data as CcusageDailyResult).daily
-          : (data as CcusageMonthlyResult).monthly;
+          ? unified.daily
+          : unified.monthly;
 
         const modelCosts = new Map<string, { cost: number; tokens: number }>();
         for (const entry of entries) {
@@ -284,7 +492,7 @@ export function registerStateTools(server: McpServer): void {
       }
 
       saveCostReport({
-        report_type,
+        report_type: `${report_type}:${unified.provider}`,
         total_cost_usd: totals.totalCost,
         total_tokens: totals.totalTokens,
         input_tokens: totals.inputTokens,
@@ -305,7 +513,8 @@ export function registerStateTools(server: McpServer): void {
             cache_read_tokens: totals.cacheReadTokens,
             cache_creation_tokens: totals.cacheCreationTokens,
             channel: ch, ts: mainMsg.ts,
-            message: `ccusage 비용 리포트 전송 완료: ${formatUsd(totals.totalCost)}`,
+            provider: unified.provider,
+            message: `${providerLabel} 비용 리포트 전송 완료: ${formatUsd(totals.totalCost)}`,
           }, null, 2),
         }],
       };

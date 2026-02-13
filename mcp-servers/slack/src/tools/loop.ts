@@ -16,6 +16,8 @@ import {
 } from "../db.js";
 import { pollNow } from "../background-poller.js";
 
+const COMMAND_LOOP_POLLNOW_INTERVAL_MS = parseInt(process.env.COMMAND_LOOP_POLLNOW_INTERVAL_MS || "10000", 10);
+
 // ── Reaction-as-Command ────────────────────────────────────────
 
 /** Reaction names that map to specific command intents */
@@ -229,7 +231,7 @@ export function registerLoopTools(server: McpServer): void {
 
   server.tool(
     "slack_command_loop",
-    "Slack에서 사용자의 다음 명령을 대기합니다. Claude Code 채팅 인터페이스를 완전히 대체하는 핵심 도구입니다. 사용자가 명령을 입력할 때까지 polling하고, 명령을 수신하면 자동으로 👀 리액션 후 명령 내용을 반환합니다. 채널별 읽기 커서를 자동 추적하여 메시지 유실을 방지합니다.",
+    "Slack에서 사용자의 다음 명령을 대기합니다. Codex CLI 채팅 인터페이스를 완전히 대체하는 핵심 도구입니다. 사용자가 명령을 입력할 때까지 polling하고, 명령을 수신하면 자동으로 👀 리액션 후 명령 내용을 반환합니다. 채널별 읽기 커서를 자동 추적하여 메시지 유실을 방지합니다.",
     {
       channel: z.string().optional().describe("명령을 수신할 Slack 채널 ID"),
       timeout_seconds: z.number().min(10).max(600).default(300).describe("대기 시간 (초). 기본 300초(5분). 타임아웃 시 재호출 필요."),
@@ -324,9 +326,14 @@ export function registerLoopTools(server: McpServer): void {
       }
 
       // Polling loop — SQLite-first: background poller가 10초마다 수집한 데이터를 읽음
+      let lastPollNowAt = 0;
       while (Date.now() < deadline) {
-        // 백그라운드 폴러의 최신 데이터를 즉시 반영
-        await pollNow();
+        // pollNow() 호출은 최소 간격을 두어 Slack API 부하를 제한
+        const now = Date.now();
+        if ((now - lastPollNowAt) >= COMMAND_LOOP_POLLNOW_INTERVAL_MS) {
+          await pollNow();
+          lastPollNowAt = now;
+        }
 
         // 1) 리액션 확인 (봇의 마지막 메시지에 대한 사용자 리액션)
         if (watchReactionTs) {

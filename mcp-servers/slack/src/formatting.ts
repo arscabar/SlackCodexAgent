@@ -95,9 +95,10 @@ export function getWorkflowInstructions(unreadCount: number, hasMentions: boolea
     "4. 작업 완료 후 slack_command_loop()로 다음 명령 대기",
     "5. 긴 작업 중에는 slack_check_inbox()로 중간에 미읽 메시지 확인",
     "6. reply_mode: auto(기본)=thread_ts 유무로 자동결정, thread=강제 스레드, channel=강제 채널",
+    "7. 선택이 필요하면 request_user_input 대신 slack_request_approval(options=[...])를 사용해 Slack에서 결정 받기",
   );
   if (hasMentions) {
-    instructions.push("7. @멘션된 팀원에게 작업을 위임하거나 결과를 전달하세요");
+    instructions.push("8. @멘션된 팀원에게 작업을 위임하거나 결과를 전달하세요");
   }
   return instructions;
 }

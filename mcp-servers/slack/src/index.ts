@@ -3,7 +3,7 @@
 /**
  * Slack MCP Server — Entry Point
  *
- * Claude Code ↔ User 간 Slack 기반 커뮤니케이션을 위한 MCP 서버.
+ * Codex CLI ↔ User 간 Slack 기반 커뮤니케이션을 위한 MCP 서버.
  * 모든 도구는 tools/ 하위 모듈에서 등록됩니다.
  */
 
@@ -13,6 +13,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { resolveBotUserId, getBotUserId } from "./slack-client.js";
 import { restoreTeamsFromState, saveTeamsToState, saveState } from "./state.js";
 import { startBackgroundPoller, stopBackgroundPoller } from "./background-poller.js";
+import { startAutoJoinPublicChannels, stopAutoJoinPublicChannels } from "./auto-join.js";
 
 // Tool registrations
 import { registerBasicTools } from "./tools/basic.js";
@@ -24,6 +25,7 @@ import { registerFileTools } from "./tools/file.js";
 import { registerStateTools } from "./tools/state.js";
 import { registerContextTools } from "./tools/context.js";
 import { registerDashboardTools } from "./tools/dashboard.js";
+import { registerSkillTools } from "./tools/skill.js";
 
 // ── Server ─────────────────────────────────────────────────────
 
@@ -45,6 +47,7 @@ registerFileTools(server);
 registerStateTools(server);
 registerContextTools(server);
 registerDashboardTools(server);
+registerSkillTools(server);
 
 // ── Start ──────────────────────────────────────────────────────
 
@@ -63,6 +66,7 @@ async function main() {
 
   // Start background message collector (runs independently of tool calls)
   startBackgroundPoller();
+  startAutoJoinPublicChannels();
 
   // ── Graceful Shutdown ────────────────────────────────────────
   const shutdown = async (signal: string) => {
@@ -70,6 +74,7 @@ async function main() {
 
     // Stop background poller
     stopBackgroundPoller();
+    stopAutoJoinPublicChannels();
 
     // Save team state
     try {
@@ -107,3 +112,5 @@ main().catch((err) => {
   console.error("Fatal error:", err);
   process.exit(1);
 });
+
+

@@ -12,7 +12,9 @@ import { fileURLToPath } from "url";
 // src/ lives inside the slack MCP server directory → dirname(__dirname) = slack root
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-export const STATE_DIR = resolve(__dirname, "..");          // .claude/mcp-servers/slack/
+export const STATE_DIR = process.env.MCP_STATE_DIR
+  ? resolve(process.env.MCP_STATE_DIR)
+  : resolve(__dirname, "..");          // default: mcp-servers/slack/
 export const STATE_FILE = resolve(STATE_DIR, "state.json");
 export const DB_FILE = resolve(STATE_DIR, "slack_mcp.db");
 export const DOWNLOAD_DIR = resolve(STATE_DIR, "downloads");

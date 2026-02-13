@@ -19,3 +19,17 @@ Desktop.ini
 
 # State files (runtime generated)
 mcp-servers/slack/state.json
+mcp-servers/slack/slack_mcp.db
+mcp-servers/slack/slack_mcp.db-shm
+mcp-servers/slack/slack_mcp.db-wal
+mcp-servers/slack/downloads/
+
+# Workspace/bootstrap artifacts (generated locally)
+workspaces/
+tmp/
+.claude/
+.codex/
+**/.codex/
+
+# Per-workspace Codex/MCP state
+**/.mcp-state/

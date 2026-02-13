@@ -151,6 +151,29 @@ db.exec(`
     created_at    TEXT    NOT NULL DEFAULT (datetime('now'))
   );
   CREATE INDEX IF NOT EXISTS idx_perm_status ON permission_requests(team_id, status);
+  
+  -- Cross-process approval queue (tool <-> worker bridge)
+  CREATE TABLE IF NOT EXISTS approval_requests (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id       TEXT    NOT NULL,
+    message_ts       TEXT    NOT NULL,
+    title            TEXT    NOT NULL,
+    description      TEXT    NOT NULL DEFAULT '',
+    options_json     TEXT,
+    team_id          TEXT,
+    sender           TEXT,
+    timeout_seconds  INTEGER NOT NULL DEFAULT 300,
+    status           TEXT    NOT NULL DEFAULT 'pending',
+    decision_method  TEXT,
+    decided_by       TEXT,
+    reply_text       TEXT,
+    selected_index   INTEGER,
+    selected_option  TEXT,
+    created_at       TEXT    NOT NULL DEFAULT (datetime('now')),
+    decided_at       TEXT,
+    UNIQUE(channel_id, message_ts)
+  );
+  CREATE INDEX IF NOT EXISTS idx_approval_status ON approval_requests(status, created_at);
 `);
 
 // ── Prepared Statements ────────────────────────────────────────
@@ -257,6 +280,35 @@ export const stmts: Record<string, Statement> = {
   watchCount: db.prepare(`
     SELECT COUNT(*) as cnt FROM watched_threads WHERE channel_id = ?
     AND created_at > datetime('now', '-24 hours')
+  `),
+
+  // ── Approval Queue ────────────────────────────────────────
+  approvalInsert: db.prepare(`
+    INSERT INTO approval_requests (
+      channel_id, message_ts, title, description, options_json,
+      team_id, sender, timeout_seconds
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `),
+  approvalGetById: db.prepare(`SELECT * FROM approval_requests WHERE id = ?`),
+  approvalGetByMessage: db.prepare(`
+    SELECT * FROM approval_requests WHERE channel_id = ? AND message_ts = ?
+  `),
+  approvalPending: db.prepare(`
+    SELECT * FROM approval_requests
+    WHERE status = 'pending'
+    ORDER BY created_at ASC
+    LIMIT ?
+  `),
+  approvalResolve: db.prepare(`
+    UPDATE approval_requests
+    SET status = ?, decision_method = ?, decided_by = ?, reply_text = ?,
+        selected_index = ?, selected_option = ?, decided_at = datetime('now')
+    WHERE id = ? AND status = 'pending'
+  `),
+  approvalTimeout: db.prepare(`
+    UPDATE approval_requests
+    SET status = 'timeout', decision_method = 'timeout', decided_at = datetime('now')
+    WHERE id = ? AND status = 'pending'
   `),
 };
 
@@ -634,6 +686,90 @@ export function getScheduledMessages(channelId?: string): Array<{
   }>;
 }
 
+// ── Approval Queue Helpers ──────────────────────────────────────
+
+export interface ApprovalRequestRow {
+  id: number;
+  channel_id: string;
+  message_ts: string;
+  title: string;
+  description: string;
+  options_json: string | null;
+  team_id: string | null;
+  sender: string | null;
+  timeout_seconds: number;
+  status: "pending" | "approved" | "denied" | "choice" | "timeout";
+  decision_method: string | null;
+  decided_by: string | null;
+  reply_text: string | null;
+  selected_index: number | null;
+  selected_option: string | null;
+  created_at: string;
+  decided_at: string | null;
+}
+
+export function createApprovalRequest(args: {
+  channel_id: string;
+  message_ts: string;
+  title: string;
+  description: string;
+  options?: string[];
+  team_id?: string;
+  sender?: string;
+  timeout_seconds: number;
+}): number {
+  const result = stmts.approvalInsert.run(
+    args.channel_id,
+    args.message_ts,
+    args.title,
+    args.description,
+    args.options && args.options.length > 0 ? JSON.stringify(args.options) : null,
+    args.team_id || null,
+    args.sender || null,
+    args.timeout_seconds,
+  );
+  return result.lastInsertRowid as number;
+}
+
+export function getApprovalRequestById(id: number): ApprovalRequestRow | undefined {
+  return stmts.approvalGetById.get(id) as ApprovalRequestRow | undefined;
+}
+
+export function getApprovalRequestByMessage(channelId: string, messageTs: string): ApprovalRequestRow | undefined {
+  return stmts.approvalGetByMessage.get(channelId, messageTs) as ApprovalRequestRow | undefined;
+}
+
+export function getPendingApprovalRequests(limit: number = 20): ApprovalRequestRow[] {
+  return stmts.approvalPending.all(limit) as ApprovalRequestRow[];
+}
+
+export function resolveApprovalRequest(
+  id: number,
+  decision: {
+    status: "approved" | "denied" | "choice";
+    method: string;
+    decided_by?: string | null;
+    reply_text?: string | null;
+    selected_index?: number | null;
+    selected_option?: string | null;
+  }
+): boolean {
+  const result = stmts.approvalResolve.run(
+    decision.status,
+    decision.method,
+    decision.decided_by || null,
+    decision.reply_text || null,
+    decision.selected_index ?? null,
+    decision.selected_option ?? null,
+    id,
+  );
+  return result.changes > 0;
+}
+
+export function timeoutApprovalRequest(id: number): boolean {
+  const result = stmts.approvalTimeout.run(id);
+  return result.changes > 0;
+}
 // ── Permission Request Helpers ─────────────────────────────────
 
 export function createPermissionRequest(teamId: string, requesterId: string, action: string, reason: string, messageTs: string, channelId: string): number {

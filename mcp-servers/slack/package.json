@@ -1,14 +1,16 @@
 {
   "name": "slack-mcp-server",
   "version": "1.0.0",
-  "description": "Slack MCP server for Claude Code ↔ User communication",
+  "description": "Slack MCP server for Codex CLI",
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
-    "approval": "node dist/approval-hook.js"
+    "approval": "node dist/approval-hook.js",
+    "approval-worker": "node dist/approval-worker.js",
+    "app-server-bridge": "node dist/app-server-approval-bridge.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",

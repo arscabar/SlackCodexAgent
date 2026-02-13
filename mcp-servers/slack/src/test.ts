@@ -127,7 +127,7 @@ async function test() {
   console.log("  ✅ 모든 테스트 통과!");
   console.log("═══════════════════════════════════════");
   console.log("\n다음 단계:");
-  console.log("  1. Claude Code를 재시작하여 MCP 서버 로드");
+  console.log("  1. Codex CLI를 재시작하여 MCP 서버 로드");
   console.log("  2. Agent에게: slack_send_message('안녕하세요!')");
   console.log("  3. 또는: slack_command_loop()로 명령 대기 모드 시작");
 }
